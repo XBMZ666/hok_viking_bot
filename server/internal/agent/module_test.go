@@ -8,12 +8,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/shensiying/hok_viking_bot/server/internal/app"
 	"github.com/shensiying/hok_viking_bot/server/internal/auth"
 	"github.com/shensiying/hok_viking_bot/server/internal/httpapi"
+	"github.com/shensiying/hok_viking_bot/server/internal/openviking"
 )
 
 func TestMessageRoute(t *testing.T) {
@@ -35,6 +37,7 @@ func TestMessageRoute(t *testing.T) {
 		{"extra body", "u1", question + `{}`, 400, "invalid_argument"},
 		{"spoof user", "u1", `{"question":"问","user_id":"u2"}`, 400, "invalid_argument"},
 		{"timeout", "u1", question, 504, "upstream_timeout"},
+		{"unavailable", "u1", question, 500, "internal_error"},
 		{"invalid citation", "u1", question, 500, "internal_error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -44,20 +47,22 @@ func TestMessageRoute(t *testing.T) {
 					user, _ := auth.CurrentUser(ctx)
 					return user.ID == "u1" && id == "s001", nil
 				},
-				Service: New(func(ctx context.Context, in AskInput) ([]Citation, error) {
+				Service: newTestService(func(ctx context.Context, req openviking.SearchRequest) ([]openviking.Evidence, error) {
 					calls++
-					if user, _ := auth.CurrentUser(ctx); user.ID != "u1" || in.SessionID != "s001" {
-						t.Fatal("lost identity or session")
+					if user, _ := auth.CurrentUser(ctx); user.ID != "u1" {
+						t.Fatal("lost authenticated identity")
 					}
 					switch tc.name {
+					case "unavailable":
+						return nil, openviking.ErrUnavailable
 					case "timeout":
-						return nil, context.DeadlineExceeded
+						return nil, openviking.ErrUpstreamTimeout
 					case "invalid citation":
-						src := demoCitation()
+						src := demoEvidence()
 						src.Title = ""
-						return []Citation{src}, nil
+						return []openviking.Evidence{src}, nil
 					}
-					return []Citation{demoCitation()}, nil
+					return []openviking.Evidence{demoEvidence()}, nil
 				}),
 			}
 			h := httpapi.NewHandler(slog.New(slog.NewTextHandler(io.Discard, nil)), app.NewRegistry(m))
@@ -79,7 +84,7 @@ func TestMessageRoute(t *testing.T) {
 				t.Fatal(w.Code, w.Body.String())
 			}
 			if tc.status >= 400 && tc.status < 500 && calls != 0 {
-				t.Fatal("unexpected lookup")
+				t.Fatal("unexpected search")
 			}
 			if tc.code != "" {
 				if result.Data != nil || result.Error == nil || result.Error.Code != tc.code {
@@ -91,13 +96,50 @@ func TestMessageRoute(t *testing.T) {
 			if result.Error != nil || a == nil || a.AnswerID == "" || a.SessionID != "s001" || calls != 1 {
 				t.Fatal(w.Body.String())
 			}
-			if tc.name == "first" && (len(a.Citations) != 1 || a.Citations[0] != demoCitation()) {
+			if tc.name == "first" && (len(a.Citations) != 1 || a.Citations[0].KnowledgeID != "k001") {
 				t.Fatal(w.Body.String())
 			}
 			if tc.name == "follow" && (a.Citations == nil || len(a.Citations) != 0) {
 				t.Fatal(w.Body.String())
 			}
 		})
+	}
+}
+
+func fixedService(t *testing.T) *Service {
+	t.Helper()
+	retriever, err := openviking.NewFixedRetriever(openviking.FixedOptions{
+		Aliases: map[string][]string{"李白": {"k001"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(retriever)
+}
+
+func TestCitationMatchesKnowledgeDetail(t *testing.T) {
+	raw, err := os.ReadFile("../../../docs/api/examples/knowledge-detail.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var detail struct {
+		Data struct {
+			KnowledgeID  string   `json:"knowledge_id"`
+			Title        string   `json:"title"`
+			GameVersions []string `json:"game_versions"`
+			Revision     int      `json:"revision"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		t.Fatal(err)
+	}
+	a, err := fixedService(t).Ask(t.Context(), AskInput{SessionID: "s001", Question: firstQuestion})
+	if err != nil || len(a.Citations) != 1 {
+		t.Fatalf("citations=%+v err=%v", a.Citations, err)
+	}
+	c, d := a.Citations[0], detail.Data
+	if c.KnowledgeID != d.KnowledgeID || c.Title != d.Title || c.Revision != d.Revision || !slices.Contains(d.GameVersions, c.GameVersion) {
+		t.Fatalf("citation %+v does not match detail %+v", c, d)
 	}
 }
 
@@ -109,9 +151,7 @@ func TestTwoTurns(t *testing.T) {
 			user, _ := auth.CurrentUser(ctx)
 			return user.ID == "u1" && id == "s001", nil
 		},
-		Service: New(func(ctx context.Context, in AskInput) ([]Citation, error) {
-			return []Citation{{KnowledgeID: "other", Title: "无关知识"}, demoCitation()}, nil
-		}),
+		Service: fixedService(t),
 	}
 	handler := httpapi.NewHandler(slog.New(slog.NewTextHandler(io.Discard, nil)), app.NewRegistry(m))
 	handler = httpapi.WithDevUser(true, handler)
@@ -172,8 +212,8 @@ func TestTwoTurns(t *testing.T) {
 }
 
 func TestMissingOwnershipCheck(t *testing.T) {
-	m := Module{Service: New(func(context.Context, AskInput) ([]Citation, error) {
-		t.Fatal("lookup before session ownership check")
+	m := Module{Service: newTestService(func(context.Context, openviking.SearchRequest) ([]openviking.Evidence, error) {
+		t.Fatal("search before session ownership check")
 		return nil, nil
 	})}
 	h := httpapi.NewHandler(slog.New(slog.NewTextHandler(io.Discard, nil)), app.NewRegistry(m))

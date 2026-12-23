@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/shensiying/hok_viking_bot/server/internal/openviking"
 )
 
 const maxQuestionRunes = 2000
@@ -43,17 +45,15 @@ var (
 	ErrInvalidCitation = errors.New("agent: invalid evidence reference")
 )
 
-// Lookup supplies test sources until the separate retrieval integration.
-// Only the public source fields are needed for this fixed-answer demo.
-type Lookup func(context.Context, AskInput) ([]Citation, error)
-
 type Service struct {
-	lookup Lookup
+	retriever openviking.KnowledgeRetriever
 }
 
-func New(lookup Lookup) *Service {
-	return &Service{lookup: lookup}
+func New(retriever openviking.KnowledgeRetriever) *Service {
+	return &Service{retriever: retriever}
 }
+
+const demoGameVersion = "TEST_VERSION"
 
 // Ask processes one turn after the caller verifies session ownership.
 func (s *Service) Ask(ctx context.Context, in AskInput) (Answer, error) {
@@ -64,12 +64,15 @@ func (s *Service) Ask(ctx context.Context, in AskInput) (Answer, error) {
 	if err := ctx.Err(); err != nil {
 		return Answer{}, err
 	}
-	if s.lookup == nil {
-		return Answer{}, errors.New("agent: missing lookup")
+	if s.retriever == nil {
+		return Answer{}, errors.New("agent: missing retriever")
 	}
-	sources, err := s.lookup(ctx, in)
+	sources, err := s.retriever.Search(ctx, openviking.SearchRequest{
+		Query:       in.Question,
+		GameVersion: demoGameVersion,
+	})
 	if err != nil {
-		return Answer{}, fmt.Errorf("agent: lookup: %w", err)
+		return Answer{}, fmt.Errorf("agent: search: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return Answer{}, err
@@ -81,11 +84,11 @@ func (s *Service) Ask(ctx context.Context, in AskInput) (Answer, error) {
 }
 
 // Only the demo article supports this canned answer. Ignore unrelated hits.
-func selectDemoEvidence(question string, sources []Citation) map[string]Citation {
+func selectDemoEvidence(question string, sources []openviking.Evidence) map[string]openviking.Evidence {
 	if question == "这篇李白玩法资料能用来学出装吗？" {
 		for _, src := range sources {
-			if src.KnowledgeID == "k001" && src.GameVersion == "TEST_VERSION" && src.Revision == 1 {
-				return map[string]Citation{"e1": src}
+			if src.KnowledgeID == "k001" && src.GameVersion == demoGameVersion && src.Revision == 1 {
+				return map[string]openviking.Evidence{"e1": src}
 			}
 		}
 	}
@@ -115,7 +118,7 @@ func fixedDraft(question string, hasEvidence bool) answerDraft {
 	}
 }
 
-func assemble(sessionID string, draft answerDraft, sources map[string]Citation) (Answer, error) {
+func assemble(sessionID string, draft answerDraft, sources map[string]openviking.Evidence) (Answer, error) {
 	citations := make([]Citation, 0, len(draft.evidenceIDs))
 	for _, id := range draft.evidenceIDs {
 		source, ok := sources[id]
@@ -123,7 +126,12 @@ func assemble(sessionID string, draft answerDraft, sources map[string]Citation) 
 			strings.TrimSpace(source.GameVersion) == "" || source.Revision < 1 {
 			return Answer{}, ErrInvalidCitation
 		}
-		citations = append(citations, source)
+		citations = append(citations, Citation{
+			KnowledgeID: source.KnowledgeID,
+			Title:       source.Title,
+			GameVersion: source.GameVersion,
+			Revision:    source.Revision,
+		})
 	}
 	return Answer{
 		SessionID:   sessionID,

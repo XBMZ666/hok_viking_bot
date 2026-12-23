@@ -8,26 +8,26 @@
 
 ```sh
 cd server
-go test -v ./internal/agent -run '^TestTwoTurns$'
+go test -v ./internal/agent -run '^(TestTwoTurns|TestCitationMatchesKnowledgeDetail)$'
 go test ./...
 go vet ./...
 go test -race -cover ./internal/agent
 ```
 
-[两轮测试](../../server/internal/agent/module_test.go) 在内存中通过 B 的注册器、HTTP 处理器和开发身份中间件发送首问、追问及错误请求。测试将完整响应与下方三个消息样例对照，单独检查服务端生成的回答 ID 非空且各轮不同。会话归属和检索使用测试替身。创建会话样例只描述协议。
+[两轮测试](../../server/internal/agent/module_test.go) 在内存中通过 B 的注册器、HTTP 处理器和开发身份中间件发送首问、追问及错误请求。测试将完整响应与下方三个消息样例对照，单独检查服务端生成的回答 ID 非空且各轮不同。会话归属使用测试替身，检索使用 E 的固定检索器和 D 的统一知识样本。创建会话样例只描述协议。
 
 [消息路由](../../server/internal/agent/module.go) 实现 `app.Module`，通过 `httpapi.RequireUser` 保护消息路径，使用 `httpapi.TraceID(r)` 读取请求编号。B 的公共启动入口目前只注册示例模块，直接启动服务不会开放 Agent 路由。装配时将以下模块交给现有注册器。
 
 ```go
 agent.Module{
-    Service:     agent.New(lookup),
+    Service:     agent.New(retriever),
     OwnsSession: ownsSession,
 }
 ```
 
 - B 提供 `ownsSession(ctx, sessionID) (bool, error)`，根据上下文中的可信用户核验会话归属。缺少检查函数时拒绝执行，不允许用客户端传入的用户 ID 代替。
-- [Service.Ask](../../server/internal/agent/service.go) 通过临时 `Lookup` 获取样例来源，只在首问匹配且命中测试知识 k001 时返回固定说明。其他问题或空检索都返回澄清，检索错误直接上报。当前不存储历史、不调用真实模型。
-- [服务测试](../../server/internal/agent/service_test.go) 使用本地替身。PR 2 将接入 E 的固定检索，并对照 D 的详情样例验证引用。
+- [Service.Ask](../../server/internal/agent/service.go) 调用注入的 `KnowledgeRetriever.Search` 获取证据，只在首问匹配且命中测试知识 k001 时返回固定说明。其他问题或空检索都返回澄清，检索错误直接上报。当前不存储历史、不调用真实模型。
+- `TestCitationMatchesKnowledgeDetail` 将固定检索生成的引用与 [D 的详情样例](examples/knowledge-detail.json) 对照。[服务测试](../../server/internal/agent/service_test.go) 另用替身验证取消、错误传递和证据筛选。
 
 ## HTTP 问答与追问协议（第一阶段提案）
 
@@ -127,7 +127,7 @@ Go 路由复用 B 的公共响应。成功返回 `{"trace_id":"...","data":{...}
 ```mermaid
 flowchart TD
     B["B 的 HTTP 入口"] -->|"已校验的调用上下文、会话 ID、问题"| A["C 的 Ask"]
-    A -->|"会话 ID 和问题"| E["检索函数（本期本地替身）"]
+    A -->|"问题和测试版本"| E["KnowledgeRetriever.Search"]
     E -->|检索结果| Q{"存在可用证据？"}
     Q -->|有| G["用固定样例生成回答草稿"]
     Q -->|无| N["说明证据不足，提示补充信息"]
@@ -145,7 +145,7 @@ B 负责 HTTP 装配、鉴权、会话归属、限流、整体 HTTP 超时和公
 | 职责 | 输入与输出 | 设计理由 |
 | --- | --- | --- |
 | 编排 | 接收问题、会话 ID 和可信业务上下文，决定下一步，返回回答或错误 | 用 Go 顺序调用和条件分支表达流程，测试能直接观察走了哪条路径 |
-| 检索 | 调用注入的检索函数，拿到来源列表或错误 | 由装配方传入实现，后续对接 E 的正式 Go 定义。C 不复制接口协议、不解析 OpenViking 路径 |
+| 检索 | 调用检索接口，拿到证据列表或错误 | 由装配方传入 E 的接口实现。C 不复制接口协议、不解析 OpenViking 路径 |
 | 生成草稿 | 根据问题和本轮选中的证据返回固定文本及所用证据的局部编号 | 固定函数即可验证数据流。未来模型适配器负责转换厂商请求、响应和错误 |
 | 校验与组装 | 核对草稿引用，补齐回答 ID、会话 ID 和公开引用信息 | 业务标识与来源由服务端控制，前端只接触业务字段 |
 
@@ -204,16 +204,26 @@ B 负责 HTTP 装配、鉴权、会话归属、限流、整体 HTTP 超时和公
 
 编号校验能确认来源在本次证据集合内。要判断原文是否支持回答里的具体结论，还需用 D 的标注要点和原文做生成评测。后续排查错误时分别检查 E 是否召回、C 是否选入上下文、模型是否正确使用。
 
-## 后续检索对接（PR 2）
+## 固定检索接入
 
-本次 PR 只用 `agent.Lookup` 函数注入测试来源。它的签名是 `func(context.Context, agent.AskInput) ([]agent.Citation, error)`，只适用于固定回答演示。这里的 Citation 只有展示字段，无法代替正式检索证据。
+`agent.New` 接收 E 定义的 [KnowledgeRetriever](../../server/internal/openviking/interfaces.go)。调用方把原来返回引用的临时函数换成检索器。检索结果保留为 [Evidence](../../server/internal/openviking/model.go)，组装回答时才根据草稿中的本轮编号生成 `Citation`。因此正文、分数和来源信息不会进入问答响应。
 
-E 的 [PR #17](https://github.com/shensiying/hok_viking_bot/pull/17) 已合入 develop。下表列出 PR 2 的接入约定，当前 PR 保留测试替身。
+在从 `server/` 启动的联调程序中，可按以下方式构造上文的 `retriever`。包内测试从 `server/internal/agent/` 运行，使用检索器的默认相对路径。初始化失败应直接报告，避免将路径错误误判为未命中。
+
+```go
+retriever, err := openviking.NewFixedRetriever(openviking.FixedOptions{
+    DataPath: "testdata/knowledge/knowledge.json",
+    Aliases:  map[string][]string{"李白": {"k001"}},
+})
+if err != nil {
+    return err
+}
+```
 
 | 项目 | 接入约定 |
 | --- | --- |
 | 接口 | 通过 `internal/openviking` 的 `KnowledgeRetriever.Search(ctx, req)` 检索。具体实现由装配方注入，Agent 不依赖厂商 SDK |
-| 入参 | 沿用请求上下文，`SearchRequest` 包含 `Query`、`GameVersion`、`TopK` 和可选的 `Filter`。共享检索不传用户 ID 或会话 ID。会话历史由 `SessionStore` 单独读取 |
+| 入参 | 沿用请求上下文，`Query` 为去除首尾空白的问题，`GameVersion` 固定为联调用的 `TEST_VERSION`，`TopK` 沿用检索器默认值，`Filter` 留空。共享检索不传用户 ID 或会话 ID。会话历史由 `SessionStore` 单独读取 |
 | 返回值 | E 返回 `[]Evidence`。C 仅将本轮采用的证据转为引用，保留知识 ID、标题、游戏版本和修订号。对照 D 的详情样例检查这四个字段 |
 | 错误语义 | 空列表且无错误表示未命中，可返回澄清和空引用。超时、取消及其他检索错误向上传递 |
 
